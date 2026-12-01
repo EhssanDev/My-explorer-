@@ -15,7 +15,7 @@ data class Entry(
     val lastModified: Long
 ) {
     val name: String get() = file.name
-    val cat: Cat get() = if (isDir) Cat.OTHER else catOf(file.name)
+    val cat: Cat get() = if (isDir) Cat.OTHER else Fs.catOf(file.name)
 }
 
 /** Filesystem helpers: listing, copy/move/delete/rename, category detection and formatting.
