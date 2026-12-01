@@ -109,6 +109,8 @@ object L {
         "أدخل اسماً" to "Enter a name",
         "تفاصيل" to "Details",
         "المسار" to "Path",
-        "آخر تعديل" to "Last modified"
+        "آخر تعديل" to "Last modified",
+        "تم عرض" to "Showing",
+        "من" to "of"
     )
 }

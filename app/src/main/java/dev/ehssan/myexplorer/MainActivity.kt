@@ -10,6 +10,8 @@ import android.os.Environment
 import android.os.StatFs
 import android.text.Editable
 import android.text.TextWatcher
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -19,6 +21,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -32,6 +35,7 @@ import java.util.Locale
 private const val MATCH = MATCH_PARENT
 private const val WRAP = WRAP_CONTENT
 private const val AUTH = "dev.ehssan.myexplorer.fileprovider"
+private const val RENDER_CAP = 400
 
 class MainActivity : Activity() {
 
@@ -44,6 +48,15 @@ class MainActivity : Activity() {
     private var browseFilterTitle: String = ""
     private var searchQuery: String = ""
     private var sortMode = 0 // 0 name, 1 date, 2 size
+
+    // Raw (unfiltered, unsorted) listing for the current browseDir/browseFilter, loaded off the
+    // UI thread. Search/sort/selection only re-filter this in memory — they never touch disk —
+    // which is what makes switching tabs and filtering feel instant instead of re-scanning every
+    // time. null means "not loaded yet"; loadToken guards against a stale background scan
+    // overwriting a newer navigation.
+    private var rawEntries: List<Entry>? = null
+    private var loadToken = 0
+    private var browseLoading = false
 
     private val selection = mutableSetOf<File>()
     private var clipboard: MutableList<File>? = null
@@ -83,6 +96,7 @@ class MainActivity : Activity() {
             showPermissionGate()
         } else {
             WatchService.start(this)
+            if (rawEntries == null && !browseLoading) loadBrowse()
             showMain()
         }
     }
@@ -102,6 +116,7 @@ class MainActivity : Activity() {
             browseDir = dir
             browseFilter = null
             selection.clear()
+            loadBrowse()
         }
     }
 
@@ -109,6 +124,7 @@ class MainActivity : Activity() {
         super.onResume()
         if (showingGate && Perm.hasAllFiles()) {
             WatchService.start(this)
+            if (rawEntries == null && !browseLoading) loadBrowse()
             showMain()
         }
     }
@@ -352,12 +368,42 @@ class MainActivity : Activity() {
     }
 
     private fun body(content: FrameLayout) {
+        val t = AutoTransition()
+        t.duration = 120
+        TransitionManager.beginDelayedTransition(content, t)
         content.removeAllViews()
         when (tab) {
             0 -> content.addView(buildHome(), FrameLayout.LayoutParams(MATCH, MATCH))
             1 -> content.addView(buildBrowse(), FrameLayout.LayoutParams(MATCH, MATCH))
             else -> content.addView(buildSettings(), FrameLayout.LayoutParams(MATCH, MATCH))
         }
+    }
+
+    /** Invalidates the cached listing for the folder/category we're about to show and kicks off
+     *  a background scan for it. Call this whenever browseDir or browseFilter changes — never on
+     *  a plain search/sort/selection change, those just re-filter the cache in memory. */
+    private fun loadBrowse() {
+        rawEntries = null
+        browseLoading = true
+        val myToken = ++loadToken
+        val dir = browseDir
+        val filter = browseFilter
+        Thread {
+            val result = if (filter != null) {
+                val out = mutableListOf<File>()
+                Fs.listRecursive(Fs.root(), { Fs.catOf(it.name) == filter }, out)
+                out.map { Entry(it, false, it.length(), it.lastModified()) }
+            } else {
+                Fs.list(dir)
+            }
+            runOnUiThread {
+                if (myToken == loadToken) {
+                    rawEntries = result
+                    browseLoading = false
+                    if (tab == 1) refresh?.invoke()
+                }
+            }
+        }.start()
     }
 
     // ---------- home ----------
@@ -400,7 +446,7 @@ class MainActivity : Activity() {
 
         c.addView(col)
         rippleBg(c)
-        c.setOnClickListener { browseDir = Fs.root(); browseFilter = null; tab = 1; showMain() }
+        c.setOnClickListener { browseDir = Fs.root(); browseFilter = null; tab = 1; loadBrowse(); showMain() }
         return c
     }
 
@@ -430,6 +476,7 @@ class MainActivity : Activity() {
         browseFilterTitle = title
         tab = 1
         selection.clear()
+        loadBrowse()
         showMain()
     }
 
@@ -438,6 +485,7 @@ class MainActivity : Activity() {
         browseFilter = null
         tab = 1
         selection.clear()
+        loadBrowse()
         showMain()
     }
 
@@ -478,20 +526,14 @@ class MainActivity : Activity() {
     // ---------- browse ----------
 
     private fun currentEntries(): List<Entry> {
-        val list: List<Entry> = if (browseFilter != null) {
-            val out = mutableListOf<File>()
-            Fs.listRecursive(Fs.root(), { Fs.catOf(it.name) == browseFilter }, out)
-            out.map { Entry(it, false, it.length(), it.lastModified()) }
-                .sortedWith(when (sortMode) {
-                    1 -> compareByDescending { it.lastModified }
-                    2 -> compareByDescending { it.size }
-                    else -> compareBy { it.name.lowercase(Locale.US) }
-                })
-        } else {
-            Fs.list(browseDir, sortMode)
-        }
-        if (searchQuery.isBlank()) return list
-        return list.filter { it.name.contains(searchQuery, ignoreCase = true) }
+        val raw = rawEntries ?: return emptyList()
+        var list = raw.sortedWith(when (sortMode) {
+            1 -> compareByDescending<Entry> { it.isDir }.thenByDescending { it.lastModified }
+            2 -> compareByDescending<Entry> { it.isDir }.thenByDescending { it.size }
+            else -> compareByDescending<Entry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) }
+        })
+        if (searchQuery.isNotBlank()) list = list.filter { it.name.contains(searchQuery, ignoreCase = true) }
+        return list
     }
 
     private fun browseTitle(): String {
@@ -511,11 +553,13 @@ class MainActivity : Activity() {
             row.addView(iconBtn(R.drawable.ic_close, 18) {
                 browseFilter = null
                 browseDir = Fs.root()
+                loadBrowse()
                 showMain()
             })
         } else if (canGoUp()) {
             row.addView(iconBtn(if (L.isAr()) R.drawable.ic_chevron_right else R.drawable.ic_chevron_left, 18) {
                 browseDir = browseDir.parentFile ?: Fs.root()
+                loadBrowse()
                 refresh?.invoke()
             })
         }
@@ -618,6 +662,7 @@ class MainActivity : Activity() {
                 toggleSelect(e.file)
             } else if (e.isDir) {
                 browseDir = e.file
+                loadBrowse()
                 refresh?.invoke()
             } else {
                 openFile(e.file)
@@ -668,6 +713,17 @@ class MainActivity : Activity() {
         col.setPadding(dp(16), dp(4), dp(16), dp(24))
         sv.addView(col)
 
+        if (rawEntries == null) {
+            if (!browseLoading) loadBrowse()
+            val loadingWrap = FrameLayout(this)
+            val pb = ProgressBar(this)
+            pb.indeterminateTintList = ColorStateList.valueOf(cPrimary)
+            loadingWrap.addView(pb, FrameLayout.LayoutParams(WRAP, WRAP).also { it.gravity = Gravity.CENTER })
+            col.addView(loadingWrap, lin(MATCH, dp(160)))
+            outer.addView(sv, lin(MATCH, 0, 1f))
+            return outer
+        }
+
         val entries = currentEntries()
         if (entries.isEmpty()) {
             val empty = card()
@@ -677,8 +733,15 @@ class MainActivity : Activity() {
             empty.addView(t)
             col.addView(empty, lin(MATCH, WRAP))
         } else {
-            val rows = entries.map { fileRow(it) }
+            val shown = entries.take(RENDER_CAP)
+            val rows = shown.map { fileRow(it) }
             col.addView(groupCard(rows), lin(MATCH, WRAP))
+            if (entries.size > RENDER_CAP) {
+                col.addView(raw(
+                    L.t("تم عرض") + " $RENDER_CAP " + L.t("من") + " ${entries.size}",
+                    12f, cOnSurfaceMuted
+                ).also { it.gravity = Gravity.CENTER; it.setPadding(0, dp(10), 0, 0) })
+            }
         }
 
         outer.addView(sv, lin(MATCH, 0, 1f))
@@ -707,7 +770,7 @@ class MainActivity : Activity() {
                 val name = input.text.toString().trim()
                 if (name.isEmpty()) return@setPositiveButton
                 val created = Fs.createFolder(browseDir, name)
-                if (created == null) toast("موجود مسبقاً") else { toast("تم الإنشاء"); refresh?.invoke() }
+                if (created == null) toast("موجود مسبقاً") else { toast("تم الإنشاء"); loadBrowse(); refresh?.invoke() }
             }
             .setNegativeButton(L.t("إلغاء"), null)
             .show()
@@ -735,6 +798,7 @@ class MainActivity : Activity() {
         }
         toast(if (clipboardCut) "تم النقل" else "تم اللصق")
         if (clipboardCut) clipboard = null
+        loadBrowse()
         refresh?.invoke()
     }
 
@@ -746,6 +810,7 @@ class MainActivity : Activity() {
                 items.forEach { Fs.deleteRecursive(it) }
                 selection.clear()
                 toast("تم الحذف")
+                loadBrowse()
                 refresh?.invoke()
             }
             .setNegativeButton(L.t("إلغاء"), null)
@@ -767,6 +832,7 @@ class MainActivity : Activity() {
                     toast("الاسم مستخدم بالفعل")
                 } else {
                     selection.clear()
+                    loadBrowse()
                     refresh?.invoke()
                 }
             }
@@ -793,6 +859,7 @@ class MainActivity : Activity() {
                     browseDir = dest
                     browseFilter = null
                     selection.clear()
+                    loadBrowse()
                     showMain()
                 }
             } catch (e: Exception) {
@@ -847,7 +914,7 @@ class MainActivity : Activity() {
         items.add(L.t("حذف") to {
             AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setMessage(L.t("حذف العناصر المحددة؟"))
-                .setPositiveButton(L.t("حذف")) { _, _ -> Fs.deleteRecursive(e.file); toast("تم الحذف"); refresh?.invoke() }
+                .setPositiveButton(L.t("حذف")) { _, _ -> Fs.deleteRecursive(e.file); toast("تم الحذف"); loadBrowse(); refresh?.invoke() }
                 .setNegativeButton(L.t("إلغاء"), null)
                 .show()
         })
